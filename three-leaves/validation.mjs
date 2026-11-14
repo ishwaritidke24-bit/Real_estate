@@ -1,0 +1,81 @@
+import { chromium, expect } from '@playwright/test'
+import fs from 'node:fs'
+fs.mkdirSync('validation', { recursive: true })
+const browser = await chromium.launch({ channel: 'msedge', headless: true })
+const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+const errors = [], results = {}
+page.on('pageerror', e => errors.push(e.message))
+try {
+ await page.goto('http://127.0.0.1:5173')
+ await expect(page.locator('.loading-panel')).toHaveCount(0, { timeout: 30000 })
+ await expect(page.locator('canvas')).toHaveCount(0)
+ await expect(page.locator('select option')).toHaveCount(1)
+ results.media = await page.locator('video').evaluate(v => ({ duration: v.duration, width: v.videoWidth, height: v.videoHeight, paused: v.paused, muted: v.muted, fit: getComputedStyle(v).objectFit }))
+ if (!results.media.paused || !results.media.muted || results.media.fit !== 'contain') throw Error('Video presentation contract failed')
+ await page.screenshot({ path: 'validation/flow-desktop.png' })
+ await page.evaluate(() => { window.seekTimes = []; const v = document.querySelector('video'); let start; v.addEventListener('seeking', () => { start = performance.now() }); v.addEventListener('seeked', () => window.seekTimes.push(performance.now() - start)) })
+ results.scrubs = []
+ for (const p of [.25, .65, .94, .4, .1, 1, 0]) {
+  await page.evaluate(p => window.scrollTo(0, p * (document.documentElement.scrollHeight - innerHeight)), p)
+  await expect.poll(() => page.locator('video').evaluate(v => v.currentTime), { timeout: 10000 }).toBeCloseTo(p * (results.media.duration - 1/24), 0)
+  await page.waitForTimeout(350)
+  results.scrubs.push(await page.locator('video').evaluate(v => v.currentTime))
+ }
+ const before = await page.locator('video').evaluate(v => v.currentTime)
+ await page.waitForTimeout(700)
+ if (before !== await page.locator('video').evaluate(v => v.currentTime)) throw Error('Frame did not hold')
+ await page.getByRole('button', { name: '04Kitchen' }).click()
+ await expect(page.locator('h2')).toHaveText('Kitchen')
+ await expect.poll(() => page.locator('video').evaluate(v => v.currentTime)).toBeCloseTo(17.1, 0)
+ await page.waitForTimeout(500)
+ await page.screenshot({ path: 'validation/flow-kitchen.png' })
+ await page.getByRole('button', { name: 'Sound off' }).click()
+ await expect.poll(() => page.locator('audio').evaluate(a => !a.paused && a.volume > .7)).toBe(true)
+ const audioBefore = await page.locator('audio').evaluate(a => a.currentTime)
+ await page.evaluate(() => window.scrollTo(0, 100))
+ await page.waitForTimeout(500)
+ if (await page.locator('audio').evaluate(a => a.currentTime) <= audioBefore) throw Error('Audio scrubbed backward')
+ await page.getByRole('button', { name: 'Sound on' }).click()
+ await expect.poll(() => page.locator('audio').evaluate(a => a.paused && a.volume === 0)).toBe(true)
+ results.audio = 'Explicit start, fade-in, independent reverse, fade-out passed'
+ await page.getByRole('slider').focus()
+ await page.keyboard.press('End')
+ await expect.poll(() => page.locator('video').evaluate(v => v.currentTime)).toBeGreaterThan(23)
+ results.seekMs = await page.evaluate(() => ({ count: window.seekTimes.length, average: window.seekTimes.reduce((a,b) => a+b,0)/window.seekTimes.length, max: Math.max(...window.seekTimes) }))
+ for (const viewport of [{ width: 390, height: 844 }, { width: 375, height: 667 }, { width: 844, height: 390 }]) {
+  await page.setViewportSize(viewport)
+  await page.waitForTimeout(500)
+  await page.getByRole('button', { name: '05Bedroom' }).click()
+  await expect(page.locator('h2')).toHaveText('Bedroom')
+  await expect.poll(() => page.locator('video').evaluate(v => v.currentTime)).toBeCloseTo(19.5, 0)
+  await page.waitForTimeout(500)
+  if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw Error('Horizontal overflow')
+  const bounds = await page.locator('.controls').boundingBox()
+  if (bounds.y < -2 || bounds.y + bounds.height > viewport.height + 2) throw Error('Clipped controls')
+  await page.screenshot({ path: `validation/flow-${viewport.width}.png` })
+ }
+ const failed = await browser.newPage()
+ await failed.route('**/*flow-web.mp4', r => r.abort())
+ await failed.goto('http://127.0.0.1:5173')
+ await expect(failed.getByRole('button', { name: 'Retry film' })).toBeVisible()
+ await failed.screenshot({ path: 'validation/flow-error.png' })
+ await failed.unroute('**/*flow-web.mp4')
+ await failed.getByRole('button', { name: 'Retry film' }).click()
+ await expect(failed.locator('.loading-panel')).toHaveCount(0, { timeout: 30000 })
+ results.failureRecovery = 'Passed'
+ await failed.close()
+ const loading = await browser.newPage()
+ await loading.route('**/*flow-web.mp4', async r => { await new Promise(resolve => setTimeout(resolve, 1800)); await r.continue() })
+ await loading.goto('http://127.0.0.1:5173', { waitUntil: 'domcontentloaded' })
+ await expect(loading.locator('.loading-panel')).toBeVisible()
+ await loading.screenshot({ path: 'validation/flow-loading.png' })
+ await expect(loading.locator('.loading-panel')).toHaveCount(0, { timeout: 30000 })
+ await loading.close()
+ if (errors.length) throw Error(errors.join('\n'))
+ results.errors = errors
+ results.status = 'passed'
+} finally {
+ fs.writeFileSync('validation/flow-results.json', JSON.stringify(results, null, 2))
+ console.log(JSON.stringify(results, null, 2))
+ await browser.close()
+}
